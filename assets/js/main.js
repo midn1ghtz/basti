@@ -59,6 +59,169 @@
     map.forEach((_, id) => { const s = document.getElementById(id); s && io.observe(s); });
   }
 
+  /* ---------- Performance guard ----------
+     Watches the frame rate. If it stays below ~40 fps for two seconds in a row, the page switches to a lighter
+     mode (.perf-lite: no live blur, fewer particles), so slower devices never stutter. */
+  if (!reduceMotion) {
+    let samples = [], last = 0, bad = 0;
+    const watch = (now) => {
+      const dt = now - last; last = now;
+      if (dt > 0 && dt < 250) samples.push(dt);              // ignore pauses (tab switch etc.)
+      if (samples.length >= 60) {
+        samples.sort((a, b) => a - b);
+        bad = samples[30] > 24 ? bad + 1 : 0;
+        samples = [];
+        if (bad >= 2) {
+          document.documentElement.classList.add('perf-lite');
+          window.dispatchEvent(new Event('perf-lite'));
+          return;                                            // done, stop watching
+        }
+      }
+      requestAnimationFrame(watch);
+    };
+    requestAnimationFrame(watch);
+  }
+
+  /* ---------- Start screen: glowing blue particles floating in 3D space with bokeh ----------
+     Each particle has a depth. Seen through a "lens" focused at mid depth: particles near the focus are small
+     sharp glowing points, the ones in front of or behind it become large soft bokeh discs.
+     The cloud turns slowly and drifts upwards; only the particles right around the cursor get nudged aside.
+     Every point has a soft glow and flickers slightly. A sparse starry sky, dark mode only.
+     Sprites are drawn once up front, so a frame is just ~110 drawImage calls; paused while the hero is off screen. */
+  const ptHost = $('.showcase__sticky');
+  if (ptHost) {
+    const cv = document.createElement('canvas');
+    cv.className = 'hero-particles'; cv.setAttribute('aria-hidden', 'true');
+    ptHost.prepend(cv);
+    const ctx = cv.getContext('2d');
+    const COLORS = [[40, 110, 255], [25, 175, 255], [30, 140, 255], [95, 70, 255]];   // blue, cyan, mid blue, a touch of violet
+    const LEVELS = 5;                                                   // 0 = in focus … 4 = strongest bokeh
+    const S = 128;
+    // sprite: in focus = bright core + glow; out of focus = flat disc with a slightly brighter rim and soft edge
+    const sprite = ([r, g, b], lvl, light) => {
+      const c = document.createElement('canvas'); c.width = c.height = S;
+      const x = c.getContext('2d'), m = S / 2, d = lvl / (LEVELS - 1);
+      const gr = x.createRadialGradient(m, m, 0, m, m, m);
+      const rgba = (a) => `rgba(${r},${g},${b},${a})`;
+      if (d === 0 && light) {
+        // pure blue: solid colour core fading into a wide soft glow
+        gr.addColorStop(0, rgba(1));
+        gr.addColorStop(0.1, rgba(0.95));
+        gr.addColorStop(0.2, rgba(0.5));
+        gr.addColorStop(0.4, rgba(0.18));
+        gr.addColorStop(0.7, rgba(0.05));
+        gr.addColorStop(1, rgba(0));
+      } else if (d === 0) {
+        // small hot core, then a long soft glow
+        gr.addColorStop(0, 'rgba(235,245,255,1)');
+        gr.addColorStop(0.05, rgba(1));
+        gr.addColorStop(0.14, rgba(0.75));
+        gr.addColorStop(0.3, rgba(0.28));
+        gr.addColorStop(0.6, rgba(0.08));
+        gr.addColorStop(1, rgba(0));
+      } else {
+        const edge = 0.94 - d * 0.22;          // softer edge the more out of focus
+        gr.addColorStop(0, rgba(0.42 - d * 0.1));
+        gr.addColorStop(edge * 0.6, rgba(0.38 - d * 0.1));
+        gr.addColorStop(edge * 0.9, rgba(0.3 - d * 0.08));     // soft small bokeh, faint rim
+        gr.addColorStop(edge, rgba(0.12));
+        gr.addColorStop(1, rgba(0));
+      }
+      x.fillStyle = gr; x.fillRect(0, 0, S, S);
+      return c;
+    };
+    const sprites = COLORS.map((col) => Array.from({ length: LEVELS }, (_, l) => sprite(col, l, false)));
+
+    const rnd = (a, b) => a + Math.random() * (b - a);
+    const N = window.innerWidth < 700 ? 70 : 130;     // sparse, like stars
+    const FOCUS = 2.2;
+    const parts = Array.from({ length: N }, () => ({
+      x: rnd(-2.6, 2.6), y: -1.6 + 3.3 * Math.pow(Math.random(), 0.55), z: rnd(0.6, 5.2),   // denser towards the bottom
+      vy: rnd(-0.045, -0.012), ph: rnd(0, Math.PI * 2), sz: Math.random() < 0.85 ? rnd(0.2, 0.5) : rnd(0.5, 0.85), c: Math.floor(rnd(0, COLORS.length)),   // mostly tiny stars, a few brighter ones
+      tw: rnd(0.6, 1.6), fr: rnd(7, 15), ox: 0, oy: 0,
+    }));
+    let W = 0, H = 0, dpr = 1, raf = 0, visible = false, last = 0, t = 0;
+    const mouse = { x: 0, y: 0, on: false };
+    const size = () => {
+      const r = ptHost.getBoundingClientRect();
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      W = r.width; H = r.height;
+      cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    const draw = (dt) => {
+      t += dt;
+      const dark = document.documentElement.dataset.theme === 'dark';
+      ctx.clearRect(0, 0, W, H);
+      if (!dark) return;                                     // stars only in dark mode
+      ctx.globalCompositeOperation = dark ? 'lighter' : 'source-over';
+      const F = Math.min(W, H * 1.4) * 0.55;                 // focal length in px (sizes)
+      const Fx = W * 0.47, Fy = H * 0.55;                    // spread fills the screen on wide and tall screens
+      const rot = t * 0.035, cr = Math.cos(rot), sr = Math.sin(rot);
+      const list = [];
+      for (const p of parts) {
+        // drift upwards with a gentle sway, wrap around
+        p.y += p.vy * dt;
+        if (p.y < -1.8) { p.y = 1.75; p.x = rnd(-2.6, 2.6); }
+        const sway = Math.sin(t * 0.4 + p.ph) * 0.08;
+        // slow turn of the whole cloud around the vertical axis (centre at depth 2.6)
+        const lx = p.x + sway, lz = p.z - 2.6;
+        const x = lx * cr - lz * sr, z = lx * sr + lz * cr + 2.6;
+        if (z < 0.35) continue;
+        let sx = W / 2 + (x / z) * Fx;
+        let sy = H / 2 + (p.y / z) * Fy;
+        // cursor: only particles within ~120px get pushed aside, then ease back
+        let tx = 0, ty = 0;
+        if (mouse.on) {
+          const dx = sx - mouse.x, dy = sy - mouse.y, d2 = dx * dx + dy * dy, R = 120;
+          if (d2 < R * R) {
+            const d = Math.sqrt(d2) || 1, f = (1 - d / R);
+            tx = (dx / d) * f * f * 70; ty = (dy / d) * f * f * 70;
+          }
+        }
+        const k = Math.min(1, dt * (tx || ty ? 7 : 1.8));
+        p.ox += (tx - p.ox) * k; p.oy += (ty - p.oy) * k;
+        sx += p.ox; sy += p.oy;
+        const defocus = Math.min(1, Math.max(0, Math.abs(z - FOCUS) - 0.7) / 2);   // a wide sharp zone, soft only in front / far behind
+        const lvl = Math.round(defocus * (LEVELS - 1));
+        const base = (p.sz * F * 0.024) / z;                  // perspective size
+        const r = Math.max(3.5, Math.min(H * 0.045, lvl === 0 ? base * 4.6 : base * (1.3 + defocus * 1.4)));   // never smaller than a visible star   // sprite has a long glow, so draw it bigger   // sharp points glow, out-of-focus ones become small soft dots
+        if (sx < -r || sx > W + r || sy < -r || sy > H + r) continue;
+        // slow breathing + a light, irregular flicker
+        const twinkle = (0.78 + 0.22 * Math.sin(t * p.tw * 2 + p.ph)) *
+          (0.88 + 0.12 * Math.sin(t * p.fr + p.ph * 3) * Math.sin(t * p.fr * 1.73 + p.ph));
+        const a = Math.min(1, 1.3 * twinkle * (1 - defocus * 0.55) * Math.min(1, (z - 0.35) * 2) * Math.min(1, 1.6 / z + 0.35));   // farther = dimmer
+        list.push({ z, sx, sy, r, a, img: sprites[p.c][lvl] });
+      }
+      list.sort((A, B) => B.z - A.z);                         // far first
+      for (const q of list) {
+        ctx.globalAlpha = q.a;
+        ctx.drawImage(q.img, q.sx - q.r, q.sy - q.r, q.r * 2, q.r * 2);
+      }
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+    };
+    const frame = (now) => {
+      raf = 0;
+      if (!visible || document.hidden) return;
+      const dt = Math.min(0.05, last ? (now - last) / 1000 : 0.016); last = now;
+      draw(dt);
+      raf = requestAnimationFrame(frame);
+    };
+    const start = () => { if (reduceMotion) { draw(0); return; } if (!raf && visible && !document.hidden) { last = 0; raf = requestAnimationFrame(frame); } };
+    new IntersectionObserver(([en]) => { visible = en.isIntersecting; if (visible) start(); }).observe(ptHost);
+    document.addEventListener('visibilitychange', start);
+    window.addEventListener('resize', () => { size(); if (reduceMotion) draw(0); });
+    ptHost.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
+      const r = cv.getBoundingClientRect();
+      mouse.x = e.clientX - r.left; mouse.y = e.clientY - r.top; mouse.on = true;
+    });
+    ptHost.addEventListener('pointerleave', () => { mouse.on = false; });
+    window.addEventListener('perf-lite', () => { parts.length = Math.ceil(parts.length / 2); });
+    size();
+  }
+
   /* ---------- Reveal on scroll ---------- */
   const reveals = $$('.reveal');
   if ('IntersectionObserver' in window && !reduceMotion) {
@@ -338,21 +501,12 @@
     heroStage.appendChild(svg);
     const cards = $$('.showcase__card .tilt', ring);
     const strokes = ['hero-scribbles__main', 'hero-scribbles__pass', 'hero-scribbles__hair'];
-    const defs = document.createElementNS(NS, 'defs');
-    svg.appendChild(defs);
     const links = cards.map((_, i) => {
-      // each link gets its own blur, so lines further back are softer (depth of field like the cards)
-      const f = document.createElementNS(NS, 'filter');
-      f.id = 'scribble-dof-' + i;
-      f.setAttribute('x', '-20%'); f.setAttribute('y', '-20%'); f.setAttribute('width', '140%'); f.setAttribute('height', '140%');
-      const blur = document.createElementNS(NS, 'feGaussianBlur');
-      blur.setAttribute('stdDeviation', '0');
-      f.appendChild(blur); defs.appendChild(f);
+      // lines further back fade out (no SVG blur filter: that was re-rendered every frame and cost the most)
       const g = document.createElementNS(NS, 'g');
-      g.setAttribute('filter', `url(#scribble-dof-${i})`);
       const paths = strokes.map((cls) => { const p = document.createElementNS(NS, 'path'); p.classList.add(cls); g.appendChild(p); return p; });
       svg.appendChild(g);
-      return { i, paths, g, blur, side: i % 2 ? 1 : -1, b: -1 };
+      return { i, paths, g, side: i % 2 ? 1 : -1, b: -1 };
     });
     const rnd = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
     let boil = 0, lastBoil = 0, raf = 0;
@@ -383,8 +537,8 @@
         const A = c[L.i], B = c[(L.i + 1) % c.length];
         L.paths.forEach((p, pass) => p.setAttribute('d', line(A, B, L, pass)));
         const depth = (depthOf(L.i) + depthOf((L.i + 1) % c.length)) / 2;
-        const b = Math.round(depth * depth * 24) / 4; // same curve as the cards: 0 … 6 px
-        if (b !== L.b) { L.b = b; L.blur.setAttribute('stdDeviation', b); L.g.style.opacity = (1 - depth * 0.35).toFixed(2); }
+        const b = Math.round(depth * 40) / 40;
+        if (b !== L.b) { L.b = b; L.g.style.opacity = (1 - depth * depth * 0.6).toFixed(3); }
       });
       raf = requestAnimationFrame(draw);
     };
@@ -394,12 +548,414 @@
     }).observe(heroStage);
   }
 
+  /* ---------- 02 About: video timeline, the playhead follows the scroll through the section ---------- */
+  const timeline = $('[data-timeline]');
+  if (timeline) {
+    const section = timeline.closest('section') || timeline;
+    const tcEl = $('[data-tc]', timeline);
+    const clips = $$('.tl-clip', timeline).map((c) => ({ el: c, s: +c.dataset.s, e: +c.dataset.e }));
+    const dur = +timeline.dataset.duration || 30, FPS = 24;
+    const pad = (n) => String(n).padStart(2, '0');
+    let tlRaf = 0;
+    const update = () => {
+      tlRaf = 0;
+      const r = section.getBoundingClientRect(), vh = window.innerHeight;
+      // 0 when the section enters at the bottom, 1 when its end reaches the middle of the screen
+      const p = clamp((vh - r.top) / (r.height + vh * 0.5));
+      timeline.style.setProperty('--p', p.toFixed(4));
+      const frames = Math.min(Math.round(p * dur * FPS), dur * FPS - 1);
+      if (tcEl) tcEl.textContent = `00:00:${pad(Math.floor(frames / FPS))}:${pad(frames % FPS)}`;
+      clips.forEach((c) => c.el.classList.toggle('is-live', p >= c.s && p < c.e));
+    };
+    const req = () => { if (!tlRaf) tlRaf = requestAnimationFrame(update); };
+    window.addEventListener('scroll', req, { passive: true });
+    window.addEventListener('resize', req);
+    update();
+  }
+
+  /* ---------- Photo wall: click a photo, it flies forward into a lightbox (‹ › and arrow keys browse, Esc / click closes) ---------- */
+  const gal = $('[data-gallery]');
+  if (gal) {
+    const cards = $$('.gal__card', gal);
+    const n = cards.length;
+    const lb = document.createElement('div');
+    lb.className = 'lb'; lb.hidden = true;
+    lb.setAttribute('role', 'dialog'); lb.setAttribute('aria-modal', 'true'); lb.setAttribute('aria-label', 'Photo');
+    const icon = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+    lb.innerHTML = '<div class="lb__veil"></div><img class="lb__img" alt="">'
+      + `<button class="lb__btn lb__close" type="button" aria-label="Close">${icon('M6 6l12 12M18 6L6 18')}</button>`
+      + `<button class="lb__btn lb__prev" type="button" aria-label="Previous photo">${icon('M15 5l-7 7 7 7')}</button>`
+      + `<button class="lb__btn lb__next" type="button" aria-label="Next photo">${icon('M9 5l7 7-7 7')}</button>`
+      + '<p class="lb__count" aria-live="polite"></p>';
+    document.body.appendChild(lb);
+    const big = $('.lb__img', lb), count = $('.lb__count', lb), closeBtn = $('.lb__close', lb);
+    let cur = -1, box = null, closing = 0;
+
+    // where the photo sits when it is "forward": as large as fits, centred
+    const target = (img) => {
+      const ar = img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 16 / 9;
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const w = Math.min(vw * (vw < 700 ? 0.92 : 0.8), vh * 0.78 * ar), h = w / ar;
+      return { left: (vw - w) / 2, top: (vh - h) / 2, width: w, height: h };
+    };
+    const place = (b) => { Object.assign(big.style, { left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', height: b.height + 'px' }); };
+    // transform that makes the big photo cover the card's spot
+    const fromCard = (card) => {
+      const r = $('img', card).getBoundingClientRect();
+      return `translate(${r.left - box.left}px, ${r.top - box.top}px) scale(${r.width / box.width}, ${r.height / box.height})`;
+    };
+    const show = (i) => {
+      cur = (i + n) % n;
+      const img = $('img', cards[cur]);
+      big.src = img.currentSrc || img.src; big.alt = img.alt;
+      box = target(img); place(box);
+      cards.forEach((c, k) => c.classList.toggle('is-lifted', k === cur));
+      count.textContent = `${cur + 1} / ${n}`;
+    };
+    const open = (i) => {
+      clearTimeout(closing);
+      lb.hidden = false;
+      show(i);
+      big.style.transition = 'none';
+      big.style.transform = reduceMotion ? 'none' : fromCard(cards[cur]);
+      void big.offsetWidth;
+      big.style.transition = '';
+      big.style.transform = 'none';
+      lb.classList.add('is-open');
+      closeBtn.focus({ preventScroll: true });
+    };
+    const close = () => {
+      if (cur < 0) return;
+      const card = cards[cur];
+      lb.classList.remove('is-open');
+      const r = card.getBoundingClientRect();
+      const onScreen = r.bottom > 0 && r.top < window.innerHeight;
+      if (onScreen && !reduceMotion) big.style.transform = fromCard(card);
+      else big.style.opacity = '0';
+      closing = setTimeout(() => {
+        lb.hidden = true; big.style.opacity = ''; big.style.transform = '';
+        card.classList.remove('is-lifted');
+        card.focus({ preventScroll: true });
+        cur = -1;
+      }, onScreen && !reduceMotion ? 600 : 250);
+    };
+    const step = (d) => {
+      if (cur < 0) return;
+      big.style.opacity = '0';
+      setTimeout(() => { show(cur + d); big.style.transform = 'none'; big.style.opacity = ''; }, 180);
+    };
+    cards.forEach((c, i) => c.addEventListener('click', () => open(i)));
+    $('.lb__veil', lb).addEventListener('click', close);
+    big.addEventListener('click', close);
+    closeBtn.addEventListener('click', close);
+    $('.lb__prev', lb).addEventListener('click', () => step(-1));
+    $('.lb__next', lb).addEventListener('click', () => step(1));
+    document.addEventListener('keydown', (e) => {
+      if (lb.hidden || !lb.classList.contains('is-open')) return;
+      if (e.key === 'Escape') close();
+      else if (e.key === 'ArrowRight') step(1);
+      else if (e.key === 'ArrowLeft') step(-1);
+    });
+    // the page does not scroll behind the open photo; a wheel turn puts it back instead
+    lb.addEventListener('wheel', (e) => { e.preventDefault(); if (Math.abs(e.deltaY) > 30) close(); }, { passive: false });
+    lb.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+    window.addEventListener('resize', () => { if (cur >= 0) { box = target($('img', cards[cur])); place(box); } });
+  }
+
+  /* ---------- 02 About: SECRET 3D layer ----------
+     Normally the photo is flat (with the usual hover tilt). Click it once and it turns into a 3D layer:
+     rotate gizmo (hover), drag a ring = rotate around that axis, drag the picture = free rotation,
+     double-click = reset, slow auto-rotation, the surface bends while it turns, black back with the logo.
+     Esc or a click outside lays it flat again. */
+  const layer = $('[data-layer3d]');
+  if (layer && window.DOMMatrix) {
+    const stage = $('.layer3d__stage', layer);
+    const plane = $('.layer3d__plane', layer);
+    const svg = $('.layer3d__gizmo', layer);
+    const NS = 'http://www.w3.org/2000/svg';
+    const R = 64, L = 84, SEG = 72;
+    const AX = { x: [1, 0, 0], y: [0, -1, 0], z: [0, 0, 1] };   // screen y points down, so "up" is -1
+    const make = (tag, cls) => { const e = document.createElementNS(NS, tag); if (cls) e.setAttribute('class', cls); svg.appendChild(e); return e; };
+    const home = () => new DOMMatrix().rotateAxisAngleSelf(0, 1, 0, 26).rotateAxisAngleSelf(1, 0, 0, 10).rotateAxisAngleSelf(0, 0, 1, 2);  // tilted to the right
+    let active = false, tween = null;
+    let M = new DOMMatrix();            // flat while the secret is off
+    let spin = 0;                       // auto-rotation (deg) around the vertical screen axis
+    const F = () => new DOMMatrix().rotateAxisAngleSelf(0, 1, 0, spin).multiply(M);
+    let Fm = F();
+
+    // ---- quaternions, for smooth turns between two orientations
+    const toQ = (m) => {
+      const r00 = m.m11, r10 = m.m12, r20 = m.m13, r01 = m.m21, r11 = m.m22, r21 = m.m23, r02 = m.m31, r12 = m.m32, r22 = m.m33;
+      const tr = r00 + r11 + r22;
+      let w, x, y, z;
+      if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; w = s / 4; x = (r21 - r12) / s; y = (r02 - r20) / s; z = (r10 - r01) / s; }
+      else if (r00 > r11 && r00 > r22) { const s = Math.sqrt(1 + r00 - r11 - r22) * 2; w = (r21 - r12) / s; x = s / 4; y = (r01 + r10) / s; z = (r02 + r20) / s; }
+      else if (r11 > r22) { const s = Math.sqrt(1 + r11 - r00 - r22) * 2; w = (r02 - r20) / s; x = (r01 + r10) / s; y = s / 4; z = (r12 + r21) / s; }
+      else { const s = Math.sqrt(1 + r22 - r00 - r11) * 2; w = (r10 - r01) / s; x = (r02 + r20) / s; y = (r12 + r21) / s; z = s / 4; }
+      return [w, x, y, z];
+    };
+    const fromQ = ([w, x, y, z]) => {
+      const a = 2 * Math.acos(clamp(w, -1, 1)), s = Math.sqrt(Math.max(0, 1 - w * w));
+      return s < 1e-6 ? new DOMMatrix() : new DOMMatrix().rotateAxisAngleSelf(x / s, y / s, z / s, a * 180 / Math.PI);
+    };
+    const slerp = (a, b, t) => {
+      let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+      if (d < 0) { b = b.map((v) => -v); d = -d; }
+      if (d > 0.9995) { const r = a.map((v, i) => v + (b[i] - v) * t), n = Math.hypot(...r); return r.map((v) => v / n); }
+      const th = Math.acos(d), s = Math.sin(th);
+      return a.map((v, i) => (Math.sin((1 - t) * th) * v + Math.sin(t * th) * b[i]) / s);
+    };
+
+    // ---- gizmo elements
+    const rings = {}, hits = {}, axes = {}, tips = {}, backs = {};
+    ['x', 'y', 'z'].forEach((k) => { backs[k] = make('path', `gz-ring gz-ring--${k} is-back`); });
+    ['x', 'y', 'z'].forEach((k) => { rings[k] = make('path', `gz-ring gz-ring--${k}`); });
+    ['x', 'y', 'z'].forEach((k) => { axes[k] = make('line', `gz-axis gz-axis--${k}`); tips[k] = make('circle', `gz-tip gz-tip--${k}`); tips[k].setAttribute('r', 4.5); });
+    make('circle', 'gz-center').setAttribute('r', 5);
+    ['x', 'y', 'z'].forEach((k) => { hits[k] = make('path', 'gz-hit'); hits[k].dataset.axis = k; });
+    svg.setAttribute('viewBox', '-100 -100 200 200');
+    const ringPts = (k) => Array.from({ length: SEG + 1 }, (_, i) => {
+      const t = (i / SEG) * Math.PI * 2, c = Math.cos(t) * R, s = Math.sin(t) * R;
+      return k === 'x' ? [0, c, s] : k === 'y' ? [c, 0, s] : [c, s, 0];
+    });
+    const RING = { x: ringPts('x'), y: ringPts('y'), z: ringPts('z') };
+    const tp = (p) => { const q = Fm.transformPoint(new DOMPoint(p[0], p[1], p[2])); return [q.x, q.y, q.z]; };
+    const proj = {};
+    const drawAll = () => {
+      Fm = F();
+      plane.style.transform = Fm.isIdentity ? '' : Fm.toString();
+      ['x', 'y', 'z'].forEach((k) => {
+        const pts = RING[k].map(tp);
+        proj[k] = pts;
+        let front = '', back = '';
+        for (let i = 0; i < SEG; i++) {
+          const a = pts[i], b = pts[i + 1], seg = `M${a[0].toFixed(1)} ${a[1].toFixed(1)}L${b[0].toFixed(1)} ${b[1].toFixed(1)}`;
+          if ((a[2] + b[2]) / 2 >= -2) front += seg; else back += seg;
+        }
+        rings[k].setAttribute('d', front); hits[k].setAttribute('d', front); backs[k].setAttribute('d', back);
+        const e = tp(AX[k].map((v) => v * L));
+        axes[k].setAttribute('x1', 0); axes[k].setAttribute('y1', 0);
+        axes[k].setAttribute('x2', e[0].toFixed(1)); axes[k].setAttribute('y2', e[1].toFixed(1));
+        axes[k].style.opacity = e[2] < -8 ? .4 : 1;
+        tips[k].setAttribute('cx', e[0].toFixed(1)); tips[k].setAttribute('cy', e[1].toFixed(1));
+      });
+    };
+
+    // ---- bendable surface: photo (front) + logo side (back) cut into vertical strips on an arc
+    const N = 12;
+    const bend = document.createElement('div');
+    bend.className = 'bend';
+    bend.setAttribute('aria-hidden', 'true');
+    const strips = Array.from({ length: N }, (_, i) => {
+      const s = document.createElement('span');
+      s.className = 'bend__s' + (i === 0 ? ' is-first' : '') + (i === N - 1 ? ' is-last' : '');
+      s.innerHTML = '<span class="bend__f"></span><span class="bend__b"></span>';
+      bend.appendChild(s);
+      return s;
+    });
+    plane.insertBefore(bend, plane.firstChild);
+    let W = 0, H = 0, k = 0, kv = 0, moved = 0;
+    const sizeBend = () => {
+      W = plane.offsetWidth; H = plane.offsetHeight;
+      const sw = W / N;
+      bend.style.setProperty('--W', W + 'px');
+      bend.style.setProperty('--H', H + 'px');
+      bend.style.setProperty('--sw', (sw + 1) + 'px');
+      strips.forEach((s, i) => {
+        s.style.setProperty('--fx', (-i * sw) + 'px');
+        s.style.setProperty('--bx', (-(N - 1 - i) * sw) + 'px');
+      });
+    };
+    const applyBend = () => {
+      const sw = W / N;
+      strips.forEach((s, i) => {
+        const arc = ((i + 0.5) / N - 0.5) * W;
+        let x = arc, z = 0, phi = 0;
+        if (Math.abs(k) > 1e-4) { const r = W / k; phi = arc / r; x = r * Math.sin(phi); z = r * (Math.cos(phi) - 1); }
+        s.style.transform = `translate3d(${(W / 2 + x - sw / 2 - 0.5).toFixed(2)}px,0,${z.toFixed(2)}px) rotateY(${phi.toFixed(4)}rad)`;
+      });
+    };
+    sizeBend(); applyBend(); drawAll();
+    if (window.ResizeObserver) new ResizeObserver(() => { sizeBend(); applyBend(); }).observe(plane);
+
+    // ---- smooth turn to a target orientation
+    const turnTo = (target, dur, done) => {
+      M = F(); spin = 0;
+      const q0 = toQ(M), q1 = toQ(target), t0 = performance.now();
+      let prev = q0;
+      tween = (now) => {
+        const t = clamp((now - t0) / dur), e = t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        const q = slerp(q0, q1, e);
+        const dot = Math.abs(q[0] * prev[0] + q[1] * prev[1] + q[2] * prev[2] + q[3] * prev[3]);
+        moved += 2 * Math.acos(Math.min(1, dot)) * 180 / Math.PI;   // lets the surface bend while it turns
+        prev = q;
+        M = t >= 1 ? target : fromQ(q);
+        drawAll();
+        if (t >= 1) { tween = null; done?.(); }
+      };
+      run();
+    };
+    const activate = () => {
+      if (active) return;
+      active = true;
+      layer.classList.remove('is-returning');
+      layer.classList.add('is-active');
+      requestAnimationFrame(() => { sizeBend(); applyBend(); turnTo(home(), 900); });
+    };
+    const deactivate = () => {
+      if (!active) return;
+      active = false; drag = null; hover = false;
+      layer.classList.remove('is-active');
+      layer.classList.add('is-returning');
+      turnTo(new DOMMatrix(), 700, () => { layer.classList.remove('is-returning'); plane.style.transform = ''; k = kv = 0; applyBend(); });
+    };
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') deactivate(); });
+    document.addEventListener('pointerdown', (e) => { if (active && !stage.contains(e.target)) deactivate(); });
+
+    // ---- dragging (only while the secret is on); a click without moving switches it on
+    const toLocal = (e) => {
+      const r = svg.getBoundingClientRect(), sc = 200 / r.width;
+      return [(e.clientX - r.left) * sc - 100, (e.clientY - r.top) * sc - 100, sc];
+    };
+    let drag = null, press = null;
+    const start = (e, axis) => {
+      if (tween) return;
+      M = F(); spin = 0;
+      const [x, y, sc] = toLocal(e);
+      drag = { axis, x, y, sc, px: e.clientX, py: e.clientY };
+      if (axis) {
+        let best = 0, bd = Infinity;
+        proj[axis].forEach((p, i) => { const d = (p[0] - x) ** 2 + (p[1] - y) ** 2; if (d < bd) { bd = d; best = i; } });
+        const a = proj[axis][best], b = proj[axis][(best + 1) % SEG];
+        const tx = b[0] - a[0], ty = b[1] - a[1], tl = Math.hypot(tx, ty) || 1;
+        drag.tx = tx / tl; drag.ty = ty / tl;
+        rings[axis].classList.add('is-hot');
+      }
+      stage.classList.add('is-dragging');
+      stage.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    };
+    ['x', 'y', 'z'].forEach((key) => hits[key].addEventListener('pointerdown', (e) => { if (!active) return; e.stopPropagation(); start(e, key); }));
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (!active) { press = { x: e.clientX, y: e.clientY }; return; }
+      start(e, null);
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.px, dy = e.clientY - drag.py;
+      drag.px = e.clientX; drag.py = e.clientY;
+      if (drag.axis) {
+        const along = (dx * drag.tx + dy * drag.ty) * drag.sc;
+        const deg = (along / R) * (180 / Math.PI);
+        const a = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[drag.axis];
+        M = M.multiply(new DOMMatrix().rotateAxisAngleSelf(a[0], a[1], a[2], deg));
+        moved += drag.axis === 'y' ? deg : deg * 0.5;
+      } else {
+        M = new DOMMatrix().rotateAxisAngleSelf(0, 1, 0, dx * 0.45).rotateAxisAngleSelf(1, 0, 0, -dy * 0.45).multiply(M);
+        moved += dx * 0.45;
+      }
+      drawAll();
+    });
+    const end = (e) => {
+      if (press && e && e.type === 'pointerup' && Math.hypot(e.clientX - press.x, e.clientY - press.y) < 6) activate();
+      press = null;
+      if (!drag) return;
+      if (drag.axis) rings[drag.axis].classList.remove('is-hot');
+      drag = null; stage.classList.remove('is-dragging');
+    };
+    stage.addEventListener('pointerup', end);
+    stage.addEventListener('pointercancel', end);
+    stage.addEventListener('dblclick', () => { if (active && !tween) turnTo(home(), 600); });
+
+    // ---- one loop: tweens, slow auto-rotation (about 12°/s, paused on hover / drag) and the bend spring
+    let hover = false, visible = false, last = 0, loopRaf = 0;
+    const frame = (now) => {
+      loopRaf = 0;
+      if (!visible) return;
+      const dt = last ? Math.min(now - last, 64) / 1000 : 0;
+      last = now;
+      if (tween) tween(now);
+      else if (active && !reduceMotion && !hover && !drag && dt > 0) { const d = dt * 12; spin = (spin + d) % 360; moved += d; drawAll(); }
+      if (dt > 0) {
+        const vel = moved / dt; moved = 0;
+        const target = reduceMotion || !(active || tween) ? 0 : clamp(vel * 0.012, -1.1, 1.1);
+        kv += (110 * (target - k) - 13 * kv) * dt;
+        k += kv * dt;
+        if (active || tween || Math.abs(k) > 1e-3) applyBend();
+      }
+      loopRaf = requestAnimationFrame(frame);
+    };
+    function run() { if (!loopRaf && visible) { last = 0; loopRaf = requestAnimationFrame(frame); } }
+    stage.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') hover = true; });
+    stage.addEventListener('pointerleave', () => { hover = false; });
+    new IntersectionObserver(([en]) => { visible = en.isIntersecting; run(); }).observe(stage);
+  }
+
+  /* ---------- Dark mode toggle (button in the header bar, choice is remembered) ---------- */
+  const themeBtns = document.querySelectorAll('[data-theme-toggle]');
+  const setThemeUi = () => {
+    const dark = document.documentElement.dataset.theme === 'dark';
+    themeBtns.forEach((b) => { b.setAttribute('aria-pressed', String(dark)); b.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode'); });
+  };
+  themeBtns.forEach((b) => b.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('midn1ght-theme', next); } catch { /* ignore */ }
+    setThemeUi();
+  }));
+  setThemeUi();
+
+  /* ---------- Background music: off by default, toggled by the button in the header ---------- */
+  const soundBtn = $('[data-sound]');
+  const music = $('[data-music]');
+  if (soundBtn && music) {
+    let fadeRaf = 0, wantPlay = false;
+    let TARGET = 0.55;
+    const range = $('[data-volume-range]');
+    if (range) {
+      try { const saved = localStorage.getItem('midn1ght-volume'); if (saved !== null) range.value = saved; } catch { /* ignore */ }
+      const apply = () => {
+        TARGET = range.value / 100;
+        range.style.setProperty('--v', range.value + '%');
+        if (!music.paused) { cancelAnimationFrame(fadeRaf); music.volume = TARGET; }
+        try { localStorage.setItem('midn1ght-volume', range.value); } catch { /* ignore */ }
+      };
+      range.addEventListener('input', apply);
+      apply();
+    }
+    const fadeTo = (v, then) => {
+      cancelAnimationFrame(fadeRaf);
+      const from = music.volume, t0 = performance.now(), dur = 700;
+      const step = (now) => {
+        const k = Math.min(1, (now - t0) / dur);
+        music.volume = from + (v - from) * k;
+        if (k < 1) fadeRaf = requestAnimationFrame(step); else then && then();
+      };
+      fadeRaf = requestAnimationFrame(step);
+    };
+    const setUi = (on) => {
+      soundBtn.classList.toggle('is-playing', on);
+      soundBtn.setAttribute('aria-pressed', String(on));
+      soundBtn.setAttribute('aria-label', on ? 'Pause music' : 'Play music');
+    };
+    const play = () => { music.volume = 0; music.play().then(() => { setUi(true); fadeTo(TARGET); }).catch(() => setUi(false)); };
+    const pause = (keepWish) => { setUi(false); fadeTo(0, () => music.pause()); if (!keepWish) wantPlay = false; };
+    soundBtn.addEventListener('click', () => {
+      wantPlay = music.paused || !soundBtn.classList.contains('is-playing');
+      wantPlay ? play() : pause();
+    });
+    // a video gets the stage: music pauses, and comes back afterwards
+    document.addEventListener('video:open', () => { if (!music.paused) pause(true); });
+    document.addEventListener('video:close', () => { if (wantPlay) play(); });
+  }
+
   /* ---------- Statement: words light up while scrolling ---------- */
   const statement = $('[data-statement]');
   let words = [];
   if (statement && !reduceMotion) {
     statement.innerHTML = statement.textContent.trim().split(/\s+/)
-      .map((w) => `<span class="w${/night|mood|beat/i.test(w) ? ' is-key' : ''}">${w}</span>`).join(' ');
+      .map((w) => `<span class="w${/midn1ght/i.test(w) ? ' is-brand' : ''}">${w}</span>`).join(' ');
     words = $$('.w', statement);
   }
   const updateStatement = () => {
@@ -435,6 +991,45 @@
   /* ======================================================================
      3D tilt — follows the pointer with perspective, eases back on leave
      ====================================================================== */
+  /* ---------- Gear + collab cards: turn towards the cursor + glossy shine (glare spot and a sheen sweeping across) ---------- */
+  if (finePointer && !reduceMotion) {
+    $$('.gear__card, .collab__card').forEach((card) => {
+      const MAX = card.classList.contains('collab__card') ? 6 : 11; // degrees
+      const cur = { rx: 0, ry: 0, gx: 50, gy: 50, lift: 0 };
+      const tgt = { ...cur };
+      let raf = 0;
+      const step = () => {
+        let moving = false;
+        for (const k in cur) {
+          cur[k] += (tgt[k] - cur[k]) * 0.14;
+          if (Math.abs(tgt[k] - cur[k]) > 0.01) moving = true;
+        }
+        const s = card.style;
+        s.setProperty('--rx', cur.rx.toFixed(2) + 'deg');
+        s.setProperty('--ry', cur.ry.toFixed(2) + 'deg');
+        s.setProperty('--px', (cur.ry / MAX).toFixed(3));
+        s.setProperty('--py', (-cur.rx / MAX).toFixed(3));
+        s.setProperty('--gx', cur.gx.toFixed(1) + '%');
+        s.setProperty('--gy', cur.gy.toFixed(1) + '%');
+        s.setProperty('--lift', cur.lift.toFixed(3));
+        raf = moving ? requestAnimationFrame(step) : 0;
+      };
+      const kick = () => { if (!raf) raf = requestAnimationFrame(step); };
+      card.addEventListener('pointermove', (e) => {
+        if (card.classList.contains('is-in')) card.classList.add('is-tilt');
+        const r = card.getBoundingClientRect();
+        const px = clamp((e.clientX - r.left) / r.width), py = clamp((e.clientY - r.top) / r.height);
+        tgt.ry = (px - 0.5) * 2 * MAX; tgt.rx = -(py - 0.5) * 2 * MAX;
+        tgt.gx = px * 100; tgt.gy = py * 100; tgt.lift = 1;
+        kick();
+      });
+      card.addEventListener('pointerleave', () => {
+        Object.assign(tgt, { rx: 0, ry: 0, gx: 50, gy: 50, lift: 0 });
+        kick();
+      });
+    });
+  }
+
   /* ======================================================================
      Consent: the site sets no cookies itself. YouTube only loads after
      consent. The choice is kept in localStorage (strictly necessary,
@@ -590,6 +1185,7 @@
       player.classList.add('is-anim');
       root.classList.add('player-open');
       setRingPaused(true);
+      document.dispatchEvent(new Event('video:open'));
 
       const loadVideo = () => {
         // No YouTube connection without consent (TDDDG § 25 / GDPR): ask inside the player first
@@ -650,6 +1246,7 @@
         frame.innerHTML = '';
         root.classList.remove('player-open');
         setRingPaused(false);
+        document.dispatchEvent(new Event('video:close'));
         const tiltEl = source && $('.tilt', source);
         if (tiltEl) tiltEl.style.visibility = '';
         const focusTo = source && source.getAttribute('tabindex') !== '-1' ? source : null;
@@ -897,18 +1494,16 @@
 
       const data = new FormData(f);
       const endpoint = (f.dataset.endpoint || '').trim();
-      const mailto = f.dataset.mailto || 'hello@midn1ghtz.com';
+      const mailto = f.dataset.mailto || 'hirschmeierb@gmail.com';
 
       if (!endpoint) {
         const lines = [
           `Name: ${data.get('name') || ''}`,
           `Email: ${data.get('email') || ''}`,
-          `Request: ${data.get('request') || '-'}`,
-          `Video: ${data.get('video') || '-'}`,
           '',
           `${data.get('message') || ''}`,
         ];
-        const subject = `${data.get('request') || 'Request'} — ${data.get('name') || ''}`;
+        const subject = `Message from ${data.get('name') || ''} — midn1ght.com`;
         window.location.href = `mailto:${mailto}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(lines.join('\n'))}`;
         setStatus(`Your email app should open now. Nothing happening? Write to <a href="mailto:${mailto}">${mailto}</a>.`, 'ok');
         return;
