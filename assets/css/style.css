@@ -1357,3 +1357,6 @@ h1, h2, .h-display, .h-1, .h-2 { font-family: var(--headline); font-weight: 700;
 .collab__card::before, .collab__card--main::before, :root[data-theme="dark"] .collab__card::before { display: none; }
 .collab__icon { background: rgba(var(--accent-rgb), .1); }
 .collab__card--main .collab__icon { background: var(--accent); }
+
+/* Gear: compact lenses (Viltrox 9 mm) at real-life scale next to the bigger zooms */
+.gear__stage img.gear__img--small { top: 36%; height: 52%; }
